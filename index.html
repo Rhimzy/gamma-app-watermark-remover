@@ -130,15 +130,40 @@ processBtn.addEventListener('click', async () => {
     log(`Found ${mediaFiles.length} media file(s).`);
     const candidates = [];
     
+    const relFiles = Object.keys(zip.files).filter(n => n.endsWith('.xml.rels'));
+    const imageUsageMap = {};
+    
+    for(const relPath of relFiles){
+      try {
+        const txt = await zip.files[relPath].async('text');
+        const relXml = new DOMParser().parseFromString(txt, 'application/xml');
+        const rels = relXml.getElementsByTagName('Relationship');
+        for(let i=0;i<rels.length;i++){
+          const r = rels[i];
+          const target = r.getAttribute('Target') || '';
+          if(target.startsWith('../media/')){
+            const imgName = target.replace('../media/', '');
+            if(!imageUsageMap[imgName]) imageUsageMap[imgName] = [];
+            imageUsageMap[imgName].push(relPath);
+          }
+        }
+      } catch(e){}
+    }
+    
     async function isGammaWatermark(path, arr, size){
       const fileName = path.split('/').pop().toLowerCase();
+      const baseName = fileName.replace(/\.[^.]+$/, '');
       
-      if(fileName.includes('gamma')){
+      if(fileName.includes('gamma') || baseName.includes('gamma')){
         log(`Found Gamma watermark by filename: ${path}`, 'info');
         return true;
       }
       
-      if(size < 800 || size > 100000) return false;
+      if(size < 500 || size > 200000) return false;
+      
+      const isUsedInMasters = imageUsageMap[path.split('/').pop()]?.some(p => 
+        p.includes('slideMaster') || p.includes('slideLayout')
+      ) || false;
       
       if(path.toLowerCase().endsWith('.png')){
         try {
@@ -146,13 +171,20 @@ processBtn.addEventListener('click', async () => {
             const width = (arr[16] << 24) | (arr[17] << 16) | (arr[18] << 8) | arr[19];
             const height = (arr[20] << 24) | (arr[21] << 16) | (arr[22] << 8) | arr[23];
             
-            if(width > height * 1.5 && width < 600 && height < 100){
-              log(`Found potential Gamma watermark by dimensions: ${path} (${width}x${height})`, 'info');
+            const isWide = width > height * 1.2;
+            const isSmall = width < 800 && height < 150;
+            const isWatermarkSize = size < 50000;
+            
+            if((isWide && isSmall && isWatermarkSize) || (isUsedInMasters && isWatermarkSize)){
+              log(`Found potential Gamma watermark: ${path} (${width}x${height}, ${prettyBytes(size)})`, 'info');
               return true;
             }
           }
         } catch(e){
         }
+      } else if(isUsedInMasters && size < 50000){
+        log(`Found potential Gamma watermark in masters: ${path} (${prettyBytes(size)})`, 'info');
+        return true;
       }
       
       return false;
@@ -161,6 +193,7 @@ processBtn.addEventListener('click', async () => {
     for(const path of mediaFiles){
       const arr = await zip.files[path].async('uint8array');
       const size = arr.length;
+      log(`Checking: ${path.split('/').pop()} (${prettyBytes(size)})`, 'info');
       if(await isGammaWatermark(path, arr, size)){
         candidates.push({path, name: path.split('/').pop(), size});
         log(`Gamma watermark candidate: ${path} (${prettyBytes(size)})`, 'warn');
@@ -168,9 +201,31 @@ processBtn.addEventListener('click', async () => {
     }
     
     if(candidates.length === 0){
-      log('No Gamma watermark found.', 'info');
-      alert('No "Made with GAMMA" watermark found — nothing to remove.');
-      return;
+      log('No Gamma watermark found. Showing all small images for review...', 'warn');
+      const smallImages = [];
+      for(const path of mediaFiles){
+        const arr = await zip.files[path].async('uint8array');
+        const size = arr.length;
+        if(size < 50000){
+          smallImages.push({path, name: path.split('/').pop(), size});
+        }
+      }
+      if(smallImages.length > 0){
+        log(`Found ${smallImages.length} small image(s) that might be watermarks:`, 'info');
+        smallImages.forEach(img => {
+          log(`  - ${img.name} (${prettyBytes(img.size)})`, 'info');
+        });
+        const proceed = confirm(`Found ${smallImages.length} small image(s). Remove all small images (<50KB) that might be watermarks?`);
+        if(proceed){
+          candidates.push(...smallImages);
+        } else {
+          alert('No watermark removed.');
+          return;
+        }
+      } else {
+        alert('No "Made with GAMMA" watermark found — nothing to remove.');
+        return;
+      }
     }
 
     log('Mapping relationships to find rIds...');
