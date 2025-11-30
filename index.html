@@ -17,6 +17,7 @@
   .btn{padding:10px 16px;border-radius:10px;border:0;cursor:pointer;font-weight:700;transition:all 0.2s ease}
   .btn-primary{background:rgba(255,255,255,0.15);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;border:1px solid rgba(255,255,255,0.2)}
   .btn-primary:hover{background:rgba(255,255,255,0.25)}
+  .btn-primary:disabled{opacity:0.5;cursor:not-allowed}
   .btn-ghost{background:rgba(255,255,255,0.05);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#e0e0e0;border:1px solid rgba(255,255,255,0.1)}
   .btn-ghost:hover{background:rgba(255,255,255,0.1)}
   .log{margin-top:16px;background:rgba(0,0,0,0.2);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);padding:12px;border-radius:10px;max-height:320px;overflow:auto;font-family:monospace;font-size:13px;border:1px solid rgba(255,255,255,0.05)}
@@ -31,11 +32,10 @@
 <body>
 <div class="card">
   <h1>🎨 Gamma Watermark Remover</h1>
-  <p class="sub">Removes the "Made with GAMMA" watermark only and cleans its XML references. Runs locally in your browser — no upload.</p>
+  <p class="sub">Removes the "Made with GAMMA" watermark from slide layouts. Runs locally in your browser.</p>
 
   <div id="drop" class="drop" role="button" tabindex="0">
-    <div id="dropText">Drop your .pptx here — or use the buttons below</div>
-    <div style="margin-top:8px;font-size:13px;color:#94a3b8">Tip: use Chrome or Firefox for best results on mobile.</div>
+    <div id="dropText">Drop your .pptx here — or use the button below</div>
   </div>
 
   <div class="controls">
@@ -78,6 +78,7 @@ function prettyBytes(n){
   const units=['B','KB','MB','GB']; let i=Math.floor(Math.log(n)/Math.log(1024));
   return (n/Math.pow(1024,i)).toFixed(i?2:0)+' '+units[i];
 }
+
 function uiSelectFile(file){
   selectedFile = file;
   fileInfo.classList.remove('hidden');
@@ -88,15 +89,12 @@ function uiSelectFile(file){
 
 drop.addEventListener('click', ()=> fileInput.click());
 drop.addEventListener('keydown', e=> { if(e.key==='Enter' || e.key===' ') fileInput.click(); });
-drop.addEventListener('touchstart', ()=> fileInput.click());
-
 drop.addEventListener('dragover', e=>{ e.preventDefault(); drop.classList.add('drag'); });
 drop.addEventListener('dragleave', ()=> drop.classList.remove('drag'));
 drop.addEventListener('drop', e=>{ e.preventDefault(); drop.classList.remove('drag'); if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uiSelectFile(e.dataTransfer.files[0]); });
 
 chooseBtn.addEventListener('click', ()=> fileInput.click());
 fileInput.addEventListener('change', e => { if(e.target.files && e.target.files[0]) uiSelectFile(e.target.files[0]); });
-
 toggleLog.addEventListener('click', ()=> logVisible?hideLog():showLog());
 
 function log(msg, level='info'){
@@ -121,220 +119,149 @@ processBtn.addEventListener('click', async () => {
 
   try {
     if(typeof JSZip === 'undefined' || typeof saveAs === 'undefined') throw new Error('Missing libraries (JSZip/FileSaver).');
-    log('Loading file into memory...');
+    log('Loading file...');
     const buf = await selectedFile.arrayBuffer();
     const zip = await JSZip.loadAsync(buf);
 
-    log('Scanning /ppt/media for Gamma watermark...');
-    const mediaFiles = Object.keys(zip.files).filter(n => /^ppt\/media\//i.test(n) && /\.(png|jpe?g|gif|svg|webp)$/i.test(n));
-    log(`Found ${mediaFiles.length} media file(s).`);
-    const candidates = [];
+    log('Finding Gamma watermark images...');
+    const mediaFiles = Object.keys(zip.files).filter(n => /^ppt\/media\//i.test(n) && /\.(png|jpe?g|svg)$/i.test(n));
     
-    const relFiles = Object.keys(zip.files).filter(n => n.endsWith('.xml.rels'));
-    const imageUsageMap = {};
+    const watermarkCandidates = [];
+    for(const path of mediaFiles){
+      const fileName = path.split('/').pop();
+      if(/^image-10\d{2}-1\.(png|jpg|jpeg)$/i.test(fileName)){
+        const arr = await zip.files[path].async('uint8array');
+        const size = arr.length;
+        if(size > 5000 && size < 20000){
+          watermarkCandidates.push({path, name: fileName, size});
+          log(`Found watermark: ${fileName} (${prettyBytes(size)})`, 'info');
+        }
+      }
+    }
+    
+    if(watermarkCandidates.length === 0){
+      log('No Gamma watermark images found.', 'warn');
+      alert('No "Made with GAMMA" watermark found.');
+      return;
+    }
+
+    log(`Found ${watermarkCandidates.length} watermark image(s)`, 'success');
+
+    log('Finding watermark references in slide layouts...');
+    const relFiles = Object.keys(zip.files).filter(n => n.includes('slideLayout') && n.endsWith('.xml.rels'));
+    const watermarkRefs = new Map();
     
     for(const relPath of relFiles){
       try {
         const txt = await zip.files[relPath].async('text');
-        const relXml = new DOMParser().parseFromString(txt, 'application/xml');
-        const rels = relXml.getElementsByTagName('Relationship');
-        for(let i=0;i<rels.length;i++){
-          const r = rels[i];
-          const target = r.getAttribute('Target') || '';
-          if(target.startsWith('../media/')){
-            const imgName = target.replace('../media/', '');
-            if(!imageUsageMap[imgName]) imageUsageMap[imgName] = [];
-            imageUsageMap[imgName].push(relPath);
-          }
-        }
-      } catch(e){}
-    }
-    
-    async function isGammaWatermark(path, arr, size){
-      const fileName = path.split('/').pop().toLowerCase();
-      const baseName = fileName.replace(/\.[^.]+$/, '');
-      
-      if(fileName.includes('gamma') || baseName.includes('gamma')){
-        log(`Found Gamma watermark by filename: ${path}`, 'info');
-        return true;
-      }
-      
-      if(size < 500 || size > 200000) return false;
-      
-      const isUsedInMasters = imageUsageMap[path.split('/').pop()]?.some(p => 
-        p.includes('slideMaster') || p.includes('slideLayout')
-      ) || false;
-      
-      if(path.toLowerCase().endsWith('.png')){
-        try {
-          if(arr.length >= 24 && arr[0] === 0x89 && arr[1] === 0x50 && arr[2] === 0x4E && arr[3] === 0x47){
-            const width = (arr[16] << 24) | (arr[17] << 16) | (arr[18] << 8) | arr[19];
-            const height = (arr[20] << 24) | (arr[21] << 16) | (arr[22] << 8) | arr[23];
-            
-            const isWide = width > height * 1.2;
-            const isSmall = width < 800 && height < 150;
-            const isWatermarkSize = size < 50000;
-            
-            if((isWide && isSmall && isWatermarkSize) || (isUsedInMasters && isWatermarkSize)){
-              log(`Found potential Gamma watermark: ${path} (${width}x${height}, ${prettyBytes(size)})`, 'info');
-              return true;
-            }
-          }
-        } catch(e){
-        }
-      } else if(isUsedInMasters && size < 50000){
-        log(`Found potential Gamma watermark in masters: ${path} (${prettyBytes(size)})`, 'info');
-        return true;
-      }
-      
-      return false;
-    }
-    
-    for(const path of mediaFiles){
-      const arr = await zip.files[path].async('uint8array');
-      const size = arr.length;
-      log(`Checking: ${path.split('/').pop()} (${prettyBytes(size)})`, 'info');
-      if(await isGammaWatermark(path, arr, size)){
-        candidates.push({path, name: path.split('/').pop(), size});
-        log(`Gamma watermark candidate: ${path} (${prettyBytes(size)})`, 'warn');
-      }
-    }
-    
-    if(candidates.length === 0){
-      log('No Gamma watermark found. Showing all small images for review...', 'warn');
-      const smallImages = [];
-      for(const path of mediaFiles){
-        const arr = await zip.files[path].async('uint8array');
-        const size = arr.length;
-        if(size < 50000){
-          smallImages.push({path, name: path.split('/').pop(), size});
-        }
-      }
-      if(smallImages.length > 0){
-        log(`Found ${smallImages.length} small image(s) that might be watermarks:`, 'info');
-        smallImages.forEach(img => {
-          log(`  - ${img.name} (${prettyBytes(img.size)})`, 'info');
-        });
-        const proceed = confirm(`Found ${smallImages.length} small image(s). Remove all small images (<50KB) that might be watermarks?`);
-        if(proceed){
-          candidates.push(...smallImages);
-        } else {
-          alert('No watermark removed.');
-          return;
-        }
-      } else {
-        alert('No "Made with GAMMA" watermark found — nothing to remove.');
-        return;
-      }
-    }
-
-    log('Mapping relationships to find rIds...');
-    const relFiles = Object.keys(zip.files).filter(n => n.endsWith('.xml.rels'));
-    const imageRelMap = {};
-    for(const c of candidates){
-      imageRelMap[c.name] = [];
-      for(const relPath of relFiles){
-        const txt = await zip.files[relPath].async('text');
-        const relXml = new DOMParser().parseFromString(txt, 'application/xml');
-        const rels = relXml.getElementsByTagName('Relationship');
-        for(let i=0;i<rels.length;i++){
-          const r = rels[i];
-          const target = r.getAttribute('Target') || '';
-          const id = r.getAttribute('Id') || '';
-          if(target.includes(c.name)){
-            const parentXml = relPath.replace('.xml.rels','.xml');
-            imageRelMap[c.name].push({relsFile: relPath, relId: id, parentXml});
-            log(`Mapped ${c.name} -> ${id} in ${relPath}`, 'info');
-          }
-        }
-      }
-    }
-
-    function removePicsByRelId(xmlDoc, relId){
-      let removed = 0;
-      const all = xmlDoc.getElementsByTagName('*');
-      const nodesToRemove = [];
-      for(let i=0;i<all.length;i++){
-        const el = all[i];
-        const local = (el.localName||'').toLowerCase();
-        if(local === 'blip'){
-          const embed = el.getAttribute('r:embed') || el.getAttribute('embed') || '';
-          if(embed === relId){
-            let anc = el;
-            while(anc.parentNode){
-              const pLocal = (anc.parentNode.localName||'').toLowerCase();
-              if(pLocal === 'pic' || pLocal.endsWith(':pic') || pLocal === 'sp' || pLocal.endsWith(':sp') || pLocal === 'graphicframe') {
-                anc = anc.parentNode;
-                break;
-              }
-              anc = anc.parentNode;
-            }
-            if(anc && !nodesToRemove.includes(anc)) nodesToRemove.push(anc);
-          }
-        }
-      }
-      for(const n of nodesToRemove){
-        if(n.parentNode){
-          n.parentNode.removeChild(n);
-          removed++;
-        }
-      }
-      return removed;
-    }
-
-    log('Removing picture shapes and relationship entries...');
-    let totalShapesRemoved = 0;
-    for(const c of candidates){
-      const mappings = imageRelMap[c.name] || [];
-      if(mappings.length === 0){
-        log(`No relationship entries found for ${c.name} — will delete file only.`, 'warn');
-      }
-      const xmlFilesToScan = new Set();
-      for(const m of mappings) xmlFilesToScan.add(m.parentXml);
-      const extraFiles = Object.keys(zip.files).filter(n => /^ppt\/(slides|slideLayouts|slideMasters)\/.*\.xml$/i.test(n));
-      extraFiles.forEach(x => xmlFilesToScan.add(x));
-
-      for(const xmlPath of Array.from(xmlFilesToScan)){
-        if(!zip.files[xmlPath]) continue;
-        const txt = await zip.files[xmlPath].async('text');
-        const xmlDoc = new DOMParser().parseFromString(txt, 'application/xml');
-        let removedThisXml = 0;
-        for(const m of mappings){
-          removedThisXml += removePicsByRelId(xmlDoc, m.relId);
-        }
-        if(removedThisXml > 0){
-          zip.file(xmlPath, new XMLSerializer().serializeToString(xmlDoc));
-          log(`Removed ${removedThisXml} shape(s) from ${xmlPath}`, 'success');
-          totalShapesRemoved += removedThisXml;
-        }
-      }
-
-      const relFilesToUpdate = new Set(mappings.map(m=>m.relsFile));
-      for(const relFilePath of Array.from(relFilesToUpdate)){
-        if(!zip.files[relFilePath]) continue;
-        const relTxt = await zip.files[relFilePath].async('text');
-        const relDoc = new DOMParser().parseFromString(relTxt, 'application/xml');
+        const parser = new DOMParser();
+        const relDoc = parser.parseFromString(txt, 'application/xml');
         const rels = relDoc.getElementsByTagName('Relationship');
-        let removedRelEntries = 0;
-        for(let i = rels.length - 1; i >= 0; i--){
-          const r = rels[i];
-          const tgt = r.getAttribute('Target') || '';
-          if(tgt.includes(c.name)){
-            r.parentNode.removeChild(r);
-            removedRelEntries++;
+        
+        for(let i=0;i<rels.length;i++){
+          const rel = rels[i];
+          const target = rel.getAttribute('Target') || '';
+          const relId = rel.getAttribute('Id') || '';
+          
+          for(const wm of watermarkCandidates){
+            if(target.includes(wm.name)){
+              const layoutXml = relPath.replace('/_rels/', '/').replace('.rels', '');
+              if(!watermarkRefs.has(wm.name)){
+                watermarkRefs.set(wm.name, []);
+              }
+              watermarkRefs.get(wm.name).push({
+                relFile: relPath,
+                relId: relId,
+                layoutXml: layoutXml
+              });
+              log(`Found reference: ${wm.name} -> ${layoutXml} (rId: ${relId})`, 'info');
+            }
           }
         }
-        if(removedRelEntries > 0){
-          zip.file(relFilePath, new XMLSerializer().serializeToString(relDoc));
-          log(`Removed ${removedRelEntries} Relationship(s) in ${relFilePath}`, 'success');
-        }
+      } catch(e){
+        log(`Error reading ${relPath}: ${e.message}`, 'error');
       }
-
-      zip.remove(c.path);
-      log(`Deleted image file ${c.path}`, 'success');
     }
 
-    log(`Removed ${candidates.length} Gamma watermark(s) and ${totalShapesRemoved} shape reference(s).`, 'success');
+    if(watermarkRefs.size === 0){
+      log('No watermark references found in layouts.', 'warn');
+      alert('Watermark images found but no references in layouts.');
+      return;
+    }
+
+    log('Removing watermark shapes from layouts...');
+    let totalShapesRemoved = 0;
+    
+    for(const [imgName, refs] of watermarkRefs){
+      for(const ref of refs){
+        if(!zip.files[ref.layoutXml]) continue;
+        
+        try {
+          const txt = await zip.files[ref.layoutXml].async('text');
+          const parser = new DOMParser();
+          const xmlDoc = parser.parseFromString(txt, 'application/xml');
+          
+          const allElements = xmlDoc.getElementsByTagName('*');
+          const shapesToRemove = [];
+          
+          for(let i=0;i<allElements.length;i++){
+            const el = allElements[i];
+            const localName = (el.localName || el.tagName || '').toLowerCase();
+            
+            if(localName === 'blip'){
+              const embed = el.getAttribute('r:embed') || el.getAttribute('embed') || '';
+              if(embed === ref.relId){
+                let shape = el;
+                while(shape && shape.parentNode){
+                  const pLocal = (shape.parentNode.localName || shape.parentNode.tagName || '').toLowerCase();
+                  if(pLocal === 'sp' || pLocal.endsWith(':sp')){
+                    if(!shapesToRemove.includes(shape.parentNode)){
+                      shapesToRemove.push(shape.parentNode);
+                    }
+                    break;
+                  }
+                  shape = shape.parentNode;
+                }
+              }
+            }
+          }
+          
+          for(const shape of shapesToRemove){
+            if(shape.parentNode){
+              shape.parentNode.removeChild(shape);
+              totalShapesRemoved++;
+            }
+          }
+          
+          if(shapesToRemove.length > 0){
+            zip.file(ref.layoutXml, new XMLSerializer().serializeToString(xmlDoc));
+            log(`Removed ${shapesToRemove.length} shape(s) from ${ref.layoutXml}`, 'success');
+          }
+          
+          const relTxt = await zip.files[ref.relFile].async('text');
+          const relDoc = parser.parseFromString(relTxt, 'application/xml');
+          const rels = relDoc.getElementsByTagName('Relationship');
+          
+          for(let i=rels.length-1;i>=0;i--){
+            const rel = rels[i];
+            const target = rel.getAttribute('Target') || '';
+            if(target.includes(imgName)){
+              rel.parentNode.removeChild(rel);
+            }
+          }
+          
+          zip.file(ref.relFile, new XMLSerializer().serializeToString(relDoc));
+          
+        } catch(e){
+          log(`Error processing ${ref.layoutXml}: ${e.message}`, 'error');
+        }
+      }
+      
+      zip.remove(watermarkCandidates.find(w => w.name === imgName).path);
+      log(`Deleted watermark image: ${imgName}`, 'success');
+    }
+
+    log(`Removed ${watermarkCandidates.length} watermark image(s) and ${totalShapesRemoved} shape(s)`, 'success');
     log('Generating cleaned PPTX...');
     const outBlob = await zip.generateAsync({type:'blob'});
     const outName = selectedFile.name.replace(/\.pptx$/i,'') + '-cleaned.pptx';
@@ -355,3 +282,4 @@ processBtn.addEventListener('click', async () => {
 </script>
 </body>
 </html>
+
